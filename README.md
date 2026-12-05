@@ -2,7 +2,7 @@
 
 Custom AMD RX 7900 XTX (`gfx1100` / RDNA3) ROCm/HIP kernel, HIP Graph fusion, and DPM tuning patches for `ggml-org/llama.cpp` — engineered for high-throughput, 200K-context inference of `Qwen4-35B-A3B` (`UD-Q8_K_XL` + MTP speculative decoding + DDR5-resident Engram).
 
-On a dual RX 7900 XTX (`gfx1100`, ROCm 7.2.1, serial layer split `-sm layer`, `n_ctx=204800`, `q8_0` KV cache, MTP `n_max=1`, `-bs`), this stack pushes throughput from **`54.5 tok/s` → `100.9 tok/s`** (+85%) on short decode, **`94.03 tok/s`** at 50K context, and **`38.67 tok/s` → `84.58 tok/s`** (+118.7%, **2.19×**) at **196K context** with exact needle recall and `81°C / 78°C` peak junction temperatures.
+On a dual RX 7900 XTX (`gfx1100`, ROCm 7.2.1, serial layer split `-sm layer`, `n_ctx=204800`, `q8_0` KV cache, MTP `n_max=1`, `-bs`), this stack pushes throughput from **`54.5 tok/s` → `101.9 tok/s`** (+87%) on short decode, **`95.83 tok/s`** at 50K context, and **`38.67 tok/s` → `86.12 tok/s`** (+122.7%, **2.23×**) at **196K context** with exact needle recall and `75°C / 74°C` peak junction temperatures.
 
 ---
 
@@ -16,17 +16,17 @@ On a dual RX 7900 XTX (`gfx1100`, ROCm 7.2.1, serial layer split `-sm layer`, `n
 
 ## Performance Summary (Dual RX 7900 XTX, `n_ctx=204800`, `q8_0` KV, MTP `n_max=1`)
 
-| Benchmark Tier | Stock Upstream (`OD_SCLK_min=2600`) | + Patch 01 + 02 | + Patch 03 + `-bs` | **+ Patch 04 (Full Stack)** | Gain vs Stock (`OD_SCLK_min=2600`) |
+| Benchmark Tier | Stock Upstream (`OD_SCLK_min=2600`) | + Patch 01 + 02 | + Patch 03 + 04 + `-bs` | **+ Patch 05 (Full Stack)** | Gain vs Stock (`OD_SCLK_min=2600`) |
 |---|---:|---:|---:|---:|---:|
-| **Short 512-tok Code Decode** | `71.23` (`b=1`) / `~75` | `89.62 – 94.34 tok/s` | `100.31 tok/s` | **`100.91 tok/s`** | **`+35% – +42%`** (`+85%` vs default DPM) |
-| **Short 512-tok Prose Decode** | — | `80.76 tok/s` | `91.34 tok/s` | **`91.89 tok/s`** | **`+13.8%`** vs P01+P02 |
-| **50K Context Prefill / Decode** | — | `~3,200` / `82.29 tok/s` | `3,212.2` / `92.17 tok/s` | **`3,219.9` / `94.03 tok/s`** | Decode **`+14.3%`** vs P01+P02 |
-| **196K Context Prefill** | `1,699.8 tok/s` (`115.5s`) | `2,906.8 tok/s` (`66.9s`) | `2,829.1 tok/s` (`69.1s`) | **`2,827.3 tok/s` (`69.1s`)** | **`+66.3%`** |
-| **196K Context Decode** | `38.67 tok/s` | `69.74 tok/s` | `79.33 tok/s` | **`84.58 tok/s`** | **`+118.7%` (2.19×)** |
+| **Short 512-tok Code Decode** | `71.23` (`b=1`) / `~75` | `89.62 – 94.34 tok/s` | `100.91 tok/s` | **`101.92 tok/s`** | **`+36% – +43%`** (`+87%` vs default DPM) |
+| **Short 512-tok Prose Decode** | — | `80.76 tok/s` | `91.89 tok/s` | **`92.82 tok/s`** | **`+14.9%`** vs P01+P02 |
+| **50K Context Prefill / Decode** | — | `~3,200` / `82.29 tok/s` | `3,219.9` / `94.03 tok/s` | **`3,267.0` / `95.83 tok/s`** | Decode **`+16.5%`** vs P01+P02 |
+| **196K Context Prefill** | `1,699.8 tok/s` (`115.5s`) | `2,906.8 tok/s` (`66.9s`) | `2,827.3 tok/s` (`69.1s`) | **`2,885.5 tok/s` (`67.7s`)** | **`+69.8%`** |
+| **196K Context Decode** | `38.67 tok/s` | `69.74 tok/s` | `84.58 tok/s` | **`86.12 tok/s`** | **`+122.7%` (2.23×)** |
 
 - **196K Needle Recall**: `PASS` (exact token + exact adjacent log line numbers at `195,494` tokens)
 - **HIP Graphs**: 100% capture & replay across both target backbone AND MTP draft `process()`/`draft()` (`graph reallocs = 0 / 0`)
-- **Full-Stress Telemetry (incl. 196K)**: Peak VRAM `24,137 / 24,079 MiB`, peak junction temp `81°C / 78°C`, `VmSwap = 0 kB`, zero `dmesg` GPU/OOM errors
+- **Full-Stress Telemetry (incl. 196K)**: Peak VRAM `24,156 / 23,775 MiB`, peak junction temp `75°C / 74°C`, `VmSwap = 0 kB`, zero `dmesg` GPU/OOM errors
 
 ---
 
@@ -75,8 +75,20 @@ Driven by 196K per-op profiling and standalone `gfx1100` cold-L3 microbenchmarki
     - **Prefill (`n_batch >= 16`) & Medium Batch (`5..15`)**: extends `lightning_indexer_kernel_tile` and `lightning_indexer_kernel_vec` with optional `row_idxs` & `w_const` so prefill skips `GET_ROWS` and `FILL` as well.
   - Lifts 196K Decode **`79.33 → 84.58 tok/s`** (`+6.6%`, **`2.19×` upstream**) and 50K Decode **`92.17 → 94.03 tok/s`** while lowering peak VRAM by `12–14 MiB`.
 
-### 5. Combined Patch & Tooling
-- `patches/rdna3-gfx1100-full.patch` — All 13 modified files in standard `git apply` / `patch -p1` format.
+### 5. `patches/05-fast11-topk-hip.patch` (HIP 11-Bit Histogram-Filter Top-K)
+Driven by 196K QSA + backend-sampling (`-bs` / `ctx_dft`) profiling and standalone `gfx1100` microbenchmarking:
+- **Replaces 10-launch 4-pass 8-bit Radix (`top-k.cu`) on ROCm/HIP (`ncols >= 2048`)**:
+  - Upstream `top_k_radix_cuda` launched 10 separate kernels per call (5 full memory passes over `src` + serial `tid==0` scan in `top_k_radix_select`), hitting both QSA (`48,896×2 → 512`, ×11 layers/step) and backend sampling (`248,320×2 → 20`, `248,320×1 → 10` on every step including short context).
+  - Our `top_k_fast11_cuda` runs only **2 `float4`-vectorized passes** over `src`:
+    1. `top_k_fast11_hist` builds a 2048-bin (11-bit top prefix, 8 KB LDS) histogram per block and reduces to L2.
+    2. `top_k_fast11_select` executes a parallel warp-scan across all 2048 bins to locate the threshold bucket.
+    3. `top_k_fast11_filter` writes `(key >> 21) > bin_t` directly to `dst` and compacts `(key >> 21) == bin_t` candidates.
+    4. `top_k_fast11_finish` resolves the exact remaining 21 bits (`11+10` bit LDS radix) in a single block per row, with a seamless **in-place GPU overflow fallback** over `src` if `cand_count > max_cand` (100% HIP Graph safe, verified 7/7 on adversarial all-zeros / all-`-inf` / low-10-bit tie / odd-width corner cases).
+  - Standalone `gfx1100` microbenchmark: **`3.27×`** on `48896×2→512` (`87.8 → 26.9 μs`), **`3.31×`** on `12544×2→512`, **`4.92×–4.97×`** on `248320→20/10` (`117 → 23.8 μs`), **`2.59×`** on `48896×128→512` prefill.
+  - End-to-end: lifts Short Code **`100.91 → 101.92 tok/s`**, Short Prose **`91.89 → 92.82 tok/s`**, 50K **`94.03 → 95.83 tok/s`**, 196K Prefill **`2,827 → 2,885.5 tok/s`** & Decode **`84.58 → 86.12 tok/s` (`2.23×` upstream)**, while freeing **`~304 MiB`** scratch/graph VRAM on GPU 1.
+
+### 6. Combined Patch & Tooling
+- `patches/rdna3-gfx1100-full.patch` — All 14 modified files in standard `git apply` / `patch -p1` format.
 - `scripts/apply-and-build.sh` — One-command apply + ROCm `gfx1100` build (supports `TASKSET_CPUS` for E-core thermal-safe builds).
 - `scripts/rdna3-dpm-tune.sh` — RX 7900 XTX `dpm=auto` + `OD_SCLK_min=2600 MHz` tuning script.
 - `scripts/bench-qwen4-tiers.py` — Reproducible Short + 67K + 196K needle & throughput benchmark.
