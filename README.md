@@ -2,7 +2,7 @@
 
 Custom AMD RX 7900 XTX (`gfx1100` / RDNA3) ROCm/HIP kernel, HIP Graph fusion, and DPM tuning patches for `ggml-org/llama.cpp` — engineered for high-throughput, 200K-context inference of `Qwen4-35B-A3B` (`UD-Q8_K_XL` + MTP speculative decoding + DDR5-resident Engram).
 
-On a dual RX 7900 XTX (`gfx1100`, ROCm 7.2.1, serial layer split `-sm layer`, `n_ctx=204800`, `q8_0` KV cache, MTP `n_max=1`, `-bs`), this stack pushes throughput from **`54.5 tok/s` → `101.9 tok/s`** (+87%) on short decode, **`95.83 tok/s`** at 50K context, and **`38.67 tok/s` → `86.12 tok/s`** (+122.7%, **2.23×**) at **196K context** with exact needle recall and `75°C / 74°C` peak junction temperatures.
+On a dual RX 7900 XTX (`gfx1100`, ROCm 7.2.1, serial layer split `-sm layer`, `n_ctx=204800`, `q8_0` KV cache, MTP `n_max=1`, `-bs`), this stack + selective `BF16 → Q8_0` repacking pushes throughput from **`54.5 tok/s` → `105.1 tok/s`** (+93%) on short decode, **`101.72 tok/s`** at 50K context, and **`38.67 tok/s` → `93.60 tok/s`** (+142.0%, **2.42×**) at **196K context** with exact needle recall, `23.4 / 23.3 GiB` peak VRAM (`>1.1 GiB` free headroom per card at 196K), and `+0.42%` (`+0.0129`) PPL delta over 8K tokens.
 
 ---
 
@@ -16,17 +16,18 @@ On a dual RX 7900 XTX (`gfx1100`, ROCm 7.2.1, serial layer split `-sm layer`, `n
 
 ## Performance Summary (Dual RX 7900 XTX, `n_ctx=204800`, `q8_0` KV, MTP `n_max=1`)
 
-| Benchmark Tier | Stock Upstream (`OD_SCLK_min=2600`) | + Patch 01 + 02 | + Patch 03 + 04 + `-bs` | **+ Patch 05 (Full Stack)** | Gain vs Stock (`OD_SCLK_min=2600`) |
+| Benchmark Tier | Stock Upstream (`OD_SCLK_min=2600`) | + Patch 01 + 02 | + Patch 03–05 + `-bs` | **+ Selective `BF16→Q8_0` Repack** | Gain vs Stock (`OD_SCLK_min=2600`) |
 |---|---:|---:|---:|---:|---:|
-| **Short 512-tok Code Decode** | `71.23` (`b=1`) / `~75` | `89.62 – 94.34 tok/s` | `100.91 tok/s` | **`101.92 tok/s`** | **`+36% – +43%`** (`+87%` vs default DPM) |
-| **Short 512-tok Prose Decode** | — | `80.76 tok/s` | `91.89 tok/s` | **`92.82 tok/s`** | **`+14.9%`** vs P01+P02 |
-| **50K Context Prefill / Decode** | — | `~3,200` / `82.29 tok/s` | `3,219.9` / `94.03 tok/s` | **`3,267.0` / `95.83 tok/s`** | Decode **`+16.5%`** vs P01+P02 |
-| **196K Context Prefill** | `1,699.8 tok/s` (`115.5s`) | `2,906.8 tok/s` (`66.9s`) | `2,827.3 tok/s` (`69.1s`) | **`2,885.5 tok/s` (`67.7s`)** | **`+69.8%`** |
-| **196K Context Decode** | `38.67 tok/s` | `69.74 tok/s` | `84.58 tok/s` | **`86.12 tok/s`** | **`+122.7%` (2.23×)** |
+| **Short 512-tok Code Decode** | `71.23` (`b=1`) / `~75` | `89.62 – 94.34 tok/s` | `101.92 tok/s` | **`105.07 tok/s`** (`105.44` remote) | **`+40% – +48%`** (`+93%` vs default DPM) |
+| **Short 512-tok Prose Decode** | — | `80.76 tok/s` | `92.82 tok/s` | **`96.10 tok/s`** | **`+19.0%`** vs P01+P02 |
+| **50K Context Prefill / Decode** | — | `~3,200` / `82.29 tok/s` | `3,267.0` / `95.83 tok/s` | **`3,117.2` / `101.72 tok/s`** | Decode **`+23.6%`** vs P01+P02 |
+| **196K Context Prefill** | `1,699.8 tok/s` (`115.5s`) | `2,906.8 tok/s` (`66.9s`) | `2,885.5 tok/s` (`67.7s`) | **`2,831.4 tok/s` (`69.0s`)** | **`+66.6%`** |
+| **196K Context Decode** | `38.67 tok/s` | `69.74 tok/s` | `86.12 tok/s` | **`93.60 tok/s`** | **`+142.0%` (2.42×)** |
 
-- **196K Needle Recall**: `PASS` (exact token + exact adjacent log line numbers at `195,494` tokens)
+- **196K Needle Recall**: `PASS` (exact token + exact adjacent log line numbers at `195,494` tokens; MTP acceptance `93.9%` at 50K, `90.3%` at 196K)
+- **Objective Quality Gate (`llama-perplexity`, 8 chunks / 8,192 tokens)**: Baseline `UD-Q8_K_XL` `3.0729 ± 0.1195` vs Selective Repack `3.0858 ± 0.1205` (**`+0.0129` / `+0.420%`**, ~1/10th of `±0.12` std error; worst-case tensor SQNR `41.09 dB`, min cosine `0.9999611`)
 - **HIP Graphs**: 100% capture & replay across both target backbone AND MTP draft `process()`/`draft()` (`graph reallocs = 0 / 0`)
-- **Full-Stress Telemetry (incl. 196K)**: Peak VRAM `24,156 / 23,775 MiB`, peak junction temp `75°C / 74°C`, `VmSwap = 0 kB`, zero `dmesg` GPU/OOM errors
+- **Full-Stress Telemetry (incl. 196K)**: Peak VRAM **`23,443 / 23,307 MiB`** (`-1,181 MiB` freed vs `UD-Q8_K_XL`), `VmSwap = 0 kB`, zero `dmesg` GPU/OOM errors
 
 ---
 
@@ -87,12 +88,24 @@ Driven by 196K QSA + backend-sampling (`-bs` / `ctx_dft`) profiling and standalo
   - Standalone `gfx1100` microbenchmark: **`3.27×`** on `48896×2→512` (`87.8 → 26.9 μs`), **`3.31×`** on `12544×2→512`, **`4.92×–4.97×`** on `248320→20/10` (`117 → 23.8 μs`), **`2.59×`** on `48896×128→512` prefill.
   - End-to-end: lifts Short Code **`100.91 → 101.92 tok/s`**, Short Prose **`91.89 → 92.82 tok/s`**, 50K **`94.03 → 95.83 tok/s`**, 196K Prefill **`2,827 → 2,885.5 tok/s`** & Decode **`84.58 → 86.12 tok/s` (`2.23×` upstream)**, while freeing **`~304 MiB`** scratch/graph VRAM on GPU 1.
 
-### 6. Combined Patch & Tooling
+### 6. Microbench-Guided Selective `BF16 → Q8_0` Repacking (`tools/repack_bf16_to_q8_0.cpp`, `tools/bench_bf16_vs_q8.cpp`)
+Driven by cold-L3 per-shape `libggml-hip.so` microbenchmarking (`tools/bench_bf16_vs_q8.cpp`) and cross-module fusion inspection:
+- **Why selective repacking beats a blind full `Q8_0` quant on RDNA3**:
+  - `Qwen4-35B-A3B` `UD-Q8_K_XL` is already 92% `Q8_0` (Shard 2 Engram table has `0 MiB` BF16 and can be hardlinked directly), with `4,701.6 MiB` of raw `BF16` in Shard 1 (`3,065 MiB` active in `blk.0..39`, `1,637 MiB` unused embedded `blk.40` MTP).
+  - Cold-L3 microbenchmarking on RX 7900 XTX (`b=2` MTP decode) proves that blindly quantizing all `BF16` tensors to `Q8_0` **regresses by `+1.37 ms/step`** on small / `K=256` projections (`hc_{attn,ffn}_up` `256×8192`: `8.95 → 24.47 μs` (`0.37×`) + breaks Patch 02 Fusion 3C; `ffn_down_shexp` `512×2048`: `6.60 → 9.20 μs` (`0.72×`); `attn_{k,v}` `2048×512`: `5.81 → 7.12 μs` (`0.82×`)), wiping out the large-projection gains!
+  - Conversely, converting **only the 160 winning `blk.0..39` tensors** (`attn_qkv_gate` `1.55×`, `attn_q` `1.47×`, `ssm_out`/`attn_output` `1.13×`, and `ffn_{gate,up}_shexp`) delivers **`-1.252 ms/step` pure decode gain** + **`-3.42 ms` prefill gain** (`Q8_0` INT8 WMMA MMQ beats BF16 rocBLAS `1.13×–1.30×` on `2048×12288` & `2048×8192`) + **`-1,200 MiB` VRAM freed** — and critically, matching `ffn_{gate,up}_shexp` (`Q8_0`) to `ffn_{gate,up}_exps` (`Q8_0`) **unlocks upstream's 6-op routed+shared `mul_mat_vec_q_moe` fusion (`fusion.cu:2096`, `gridDim.y: 8→9`)**, cutting 40 shared-expert launches/step (`-0.262 ms/step`) with zero extra `quantize_row_q8_1`.
+  - Accuracy-sensitive `indexer.{q,k}_proj` (`25 MiB`), `blk.1.ple_{key,value}` (`40 MiB`), `hc_{attn,ffn}_up` (`320 MiB`), `ffn_down_shexp` (`80 MiB`), and `attn_{k,v}` (`40 MiB`) remain in raw `BF16`.
+- **`tools/repack_bf16_to_q8_0.cpp`**: Streams GGUF v3 shards directly via `libggml-base.so` (`ggml_quantize_chunk(GGML_TYPE_Q8_0)`), preserving every KV metadata entry and every untouched tensor bit-for-bit identically while auditing per-tensor SQNR, cosine similarity, and max abs error (~18s on 4 CPU threads).
+- **KL-Divergence note on 256-expert MoE**: On `Qwen4-35B-A3B`, simply changing `-b 1024 → -b 512` on the *unmodified* `UD-Q8_K_XL` produces `Mean KLD = 0.0329` / `Same top-1 = 94.62%` due to discrete Top-8 MoE router tie-flips; the selective 160-tensor repack adds only `+0.0061` net KLD above that same-model floor (`0.0390`, `Max KLD = 3.12 < 3.47`), while a single last-layer tensor measures `KLD = 0.000029` (`99.80%` Same top-1) and 8-chunk PPL changes by only `+0.0129` (`3.0729 → 3.0858`, `+0.42%`).
+
+### 7. Combined Patch & Tooling
 - `patches/rdna3-gfx1100-full.patch` — All 14 modified files in standard `git apply` / `patch -p1` format.
 - `scripts/apply-and-build.sh` — One-command apply + ROCm `gfx1100` build (supports `TASKSET_CPUS` for E-core thermal-safe builds).
 - `scripts/rdna3-dpm-tune.sh` — RX 7900 XTX `dpm=auto` + `OD_SCLK_min=2600 MHz` tuning script.
 - `scripts/bench-qwen4-tiers.py` — Reproducible Short + 67K + 196K needle & throughput benchmark.
 - `tools/bench_bf16_mmvf.hip` — Standalone 11-kernel BF16 GEMV microbenchmark used to validate RDNA3 L0 cache behavior (`hipcc -O3 --offload-arch=gfx1100 tools/bench_bf16_mmvf.hip -o bench_bf16_mmvf`).
+- `tools/bench_bf16_vs_q8.cpp` — Cold-L3 per-shape `BF16` vs `Q8_0` + 6-op MoE+shared-expert fusion microbenchmark linking `libggml-hip.so`.
+- `tools/repack_bf16_to_q8_0.cpp` — Bit-exact GGUF v3 selective `BF16 → Q8_0` repacker with per-tensor SQNR/cosine audit (`g++ -O2 -std=c++17 -pthread tools/repack_bf16_to_q8_0.cpp -I/path/to/llama.cpp/ggml/include -L/path/to/build/bin -Wl,-rpath,/path/to/build/bin -lggml-base -o repack_bf16_to_q8_0`).
 
 ---
 
@@ -111,7 +124,18 @@ cd /path/to/7900XTX-INFRA-PATCH
 # 3. (Optional, recommended) Tune RX 7900 XTX DPM SCLK floor (requires amdgpu.ppfeaturemask=0xffffffff)
 sudo SCLK_MIN_MHZ=2600 VO_OFFSET_MV=-50 ./scripts/rdna3-dpm-tune.sh
 
-# 4. Run 3-tier verification benchmark against llama-server
+# 4. (Optional, recommended for Qwen4-35B-A3B UD-Q8_K_XL) Selectively repack 160 winning BF16 tensors -> Q8_0
+#    Hardlink shard 2 (0 MiB BF16) to the same output directory, keeping original files untouched:
+g++ -O2 -std=c++17 -pthread tools/repack_bf16_to_q8_0.cpp \
+  -I/path/to/llama.cpp/ggml/include -L/path/to/llama.cpp/build-rdna3/bin \
+  -Wl,-rpath,/path/to/llama.cpp/build-rdna3/bin -lggml-base -o repack_bf16_to_q8_0
+./repack_bf16_to_q8_0 \
+  -i Qwen4-35B-A3B-UD-Q8_K_XL-00001-of-00002.gguf \
+  -o Qwen4-35B-A3B-UD-Q8_K_XL-OPT-00001-of-00002.gguf -t 4 \
+  --include '^blk\.([0-9]|[1-3][0-9])\.(attn_qkv_gate|ssm_out|attn_q|attn_output|ffn_gate_shexp|ffn_up_shexp)\.weight$'
+ln Qwen4-35B-A3B-UD-Q8_K_XL-00002-of-00002.gguf Qwen4-35B-A3B-UD-Q8_K_XL-OPT-00002-of-00002.gguf
+
+# 5. Run 3-tier verification benchmark against llama-server
 python3 scripts/bench-qwen4-tiers.py --url http://127.0.0.1:8080 --model Qwen4-35B-A3B
 ```
 
