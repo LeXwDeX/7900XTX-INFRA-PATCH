@@ -9,3 +9,5 @@ build/
 .DS_Store
 __pycache__/
 tools/bench_bf16_mmvf
+tools/bench_bf16_vs_q8
+tools/repack_bf16_to_q8_0

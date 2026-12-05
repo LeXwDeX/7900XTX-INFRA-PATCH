@@ -124,9 +124,10 @@ static double bench_moe_shexp(ggml_backend_t backend, int64_t B, ggml_type shexp
     return us / (double)(n_iters * n_layers);
 }
 
-int main() {
-    ggml_backend_t backend = ggml_backend_cuda_init(1);
-    if (!backend) { fprintf(stderr, "Failed to init ROCm1\n"); return 1; }
+int main(int argc, char ** argv) {
+    int dev = (argc > 1) ? atoi(argv[1]) : 0;
+    ggml_backend_t backend = ggml_backend_cuda_init(dev);
+    if (!backend) { fprintf(stderr, "Failed to init ROCm%d\n", dev); return 1; }
 
     struct Shape { const char * name; int64_t K; int64_t N; int cnt; int copies; };
     Shape shapes[] = {
@@ -138,7 +139,7 @@ int main() {
         { "hc_up_unfused",   256,  8192, 80, 48 },
     };
 
-    printf("=== COLD-L3 MATMUL MICROBENCHMARK ON ROCm1 (exact build-patched libggml-hip.so) ===\n");
+    printf("=== COLD-L3 MATMUL MICROBENCHMARK ON ROCm%d (libggml-hip.so) ===\n", dev);
     printf("%-16s | %-10s | %3s | %9s | %9s | %7s | %8s | %8s\n",
            "Tensor", "Shape", "B", "BF16 (us)", "Q8_0 (us)", "Speedup", "Delta/op", "Step d_ms");
     printf("-------------------------------------------------------------------------------------------\n");
