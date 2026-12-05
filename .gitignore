@@ -10,4 +10,5 @@ build/
 __pycache__/
 tools/bench_bf16_mmvf
 tools/bench_bf16_vs_q8
+tools/bench_q8_kernels
 tools/repack_bf16_to_q8_0
