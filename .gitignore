@@ -1,0 +1,11 @@
+*.o
+*.so
+*.so.*
+*.co
+*.fb
+*.log
+*.tmp
+build/
+.DS_Store
+__pycache__/
+tools/bench_bf16_mmvf
