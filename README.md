@@ -2,7 +2,7 @@
 
 Custom AMD RX 7900 XTX (`gfx1100` / RDNA3) ROCm/HIP kernel, HIP Graph fusion, and DPM tuning patches for `ggml-org/llama.cpp` — engineered for high-throughput, 200K-context inference of `Qwen4-35B-A3B` (`UD-Q8_K_XL` + MTP speculative decoding + DDR5-resident Engram).
 
-On a dual RX 7900 XTX (`gfx1100`, ROCm 7.2.1, serial layer split `-sm layer`, `n_ctx=204800`, `q8_0` KV cache, MTP `n_max=1`, `-bs`), this stack + selective `BF16 → Q8_0` repacking pushes throughput from **`54.5 tok/s` → `112.9 tok/s`** (**2.07×**, +107%) on short decode, **`106.75 tok/s`** at 50K context, and **`38.67 tok/s` → `97.06 tok/s`** (**2.51×**, +151%) at **196K context** with exact needle recall, `23.5 / 23.3 GiB` peak VRAM (`>1.1 GiB` free headroom per card at 196K), `75°C / 72°C` peak junction temps, and `+0.42%` (`+0.0129`) PPL delta over 8K tokens.
+On a dual RX 7900 XTX (`gfx1100`, ROCm 7.2.1, serial layer split `-sm layer`, `n_ctx=204800`, `q8_0` KV cache, MTP `n_max=1`, `-bs`), this stack + selective `BF16 → Q8_0` repacking pushes throughput from **`54.5 tok/s` → `121.1 tok/s`** (**2.22×**, +122%) on short code decode, **`110.5 tok/s`** on prose decode, **`107.5 tok/s`** at 50K context, and **`38.67 tok/s` → `106.05 tok/s`** (`T=0` greedy; `18.34–18.50 ms/step` vs `19.46 ms/step` in Patch 06, **2.74×** upstream) at **196K context** with exact needle recall, 100% bit-for-bit greedy parity vs Patch 06, `23.5 / 23.3 GiB` peak VRAM (`>1.1 GiB` free headroom per card at 196K), `78°C / 76°C` peak junction temps, and `+0.42%` (`+0.0129`) PPL delta over 8K tokens.
 
 ---
 
@@ -16,18 +16,18 @@ On a dual RX 7900 XTX (`gfx1100`, ROCm 7.2.1, serial layer split `-sm layer`, `n
 
 ## Performance Summary (Dual RX 7900 XTX, `n_ctx=204800`, `q8_0` KV, MTP `n_max=1`)
 
-| Benchmark Tier | Stock Upstream (`OD_SCLK_min=2600`) | + Patch 01–05 + `-bs` | + Selective `BF16→Q8_0` Repack | **+ Patch 06 (`Q8_0×F32` Direct)** | Gain vs Stock (`OD_SCLK_min=2600`) |
+| Benchmark Tier | Stock Upstream (`OD_SCLK_min=2600`) | + Patch 01–05 + `-bs` | + Selective Repack + Patch 06 | **+ Patch 07 (`-310` launches + F32 `float4`)** | Gain vs Stock (`OD_SCLK_min=2600`) |
 |---|---:|---:|---:|---:|---:|
-| **Short 512-tok Code Decode** | `71.23` (`b=1`) / `~75` | `101.92 tok/s` | `105.07 tok/s` | **`112.91 tok/s`** | **`+51% – +59%`** (**`2.07×`** vs default DPM) |
-| **Short 512-tok Prose Decode** | — | `92.82 tok/s` | `96.10 tok/s` | **`99.53 tok/s`** | **`+23.2%`** vs P01+P02 |
-| **50K Context Prefill / Decode** | — | `3,267.0` / `95.83 tok/s` | `3,117.2` / `101.72 tok/s` | **`3,210.2` / `106.75 tok/s`** | Decode **`+29.7%`** vs P01+P02 |
-| **196K Context Prefill** | `1,699.8 tok/s` (`115.5s`) | `2,885.5 tok/s` (`67.7s`) | `2,831.4 tok/s` (`69.0s`) | **`2,838.5 tok/s` (`68.9s`)** | **`+67.0%`** |
-| **196K Context Decode** | `38.67 tok/s` | `86.12 tok/s` | `93.60 tok/s` | **`97.06 tok/s`** | **`+151.0%` (2.51×)** |
+| **Short 512-tok Code Decode** | `71.23` (`b=1`) / `~75` | `101.92 tok/s` | `112.91 tok/s` (`16.54 ms/step`) | **`121.05` (remote `121.13 tok/s`, `15.40 ms/step`)** | **`+61% – +70%`** (**`2.22×`** vs default DPM) |
+| **Short 512-tok Prose Decode** | — | `92.82 tok/s` | `99.53 tok/s` (`17.44 ms/step`) | **`110.48` (remote `109.91 tok/s`, `15.70 ms/step`)** | **`+36.8%`** vs P01+P02 |
+| **50K Context Prefill / Decode** | — | `3,267.0` / `95.83 tok/s` | `3,210.2` / `106.75 tok/s` (`18.30 ms/step`) | **`3,196.9` / `107.54 tok/s`** (`17.50 ms/step`) | Decode **`+30.7%`** vs P01+P02 |
+| **196K Context Prefill** | `1,699.8 tok/s` (`115.5s`) | `2,885.5 tok/s` (`67.7s`) | `2,838.5 tok/s` (`68.9s`) | **`2,834.7 tok/s` (`69.0s`)** | **`+66.8%`** |
+| **196K Context Decode** | `38.67 tok/s` | `86.12 tok/s` | `97.06 tok/s` (`19.46 ms/step`) | **`106.05` (`T=0`) / `98.62 tok/s` (`T=1`, `18.34 ms/step`)** | **`+155% – +174%` (`2.55× – 2.74×`)** |
 
-- **196K Needle Recall**: `PASS` (exact token + exact adjacent log line numbers at `195,494` tokens; MTP acceptance `86.5%` Code / `93.9%` at 50K / `88.9%` at 196K)
-- **Objective Quality Gate**: 13/13 dense + odd-row + MoE + 6-op fused exactness tests pass (`1.3e-7 – 1.7e-5` max abs err vs double-precision CPU FP32 reference; eliminates `q8_1` activation quantization error); selective repack 8-chunk PPL `3.0729 → 3.0858` (`+0.0129` / `+0.420%`, ~1/10th of `±0.12` std err)
-- **HIP Graphs**: 100% capture & replay across both target backbone AND MTP draft `process()`/`draft()` (`graph reallocs = 0 / 0`)
-- **Full-Stress Telemetry (incl. 196K)**: Peak VRAM **`23,456 / 23,314 MiB`** (`-1.17 GiB` freed vs `UD-Q8_K_XL`), peak junction temp **`75°C / 72°C`**, `VmSwap = 0 kB`, zero `dmesg` GPU/OOM errors
+- **196K Needle Recall**: `PASS` (exact token + exact adjacent log line numbers at `195,494` tokens; pure step time drops **`19.46 → 18.34–18.50 ms/step`**, `-1.12 ms/step` at both short and 196K context)
+- **Objective Quality Gate**: 16/16 Patch 07 isolated FP64-reference exactness tests (`1.28e-7 – 7.25e-6`, incl. in-place aliasing & prefill `T=1024`) + 13/13 Patch 06 `Q8_0 × F32` exactness tests pass, and **end-to-end greedy (`T=0`) output is 100% bit-for-bit identical to Patch 06**; selective repack 8-chunk PPL `3.0729 → 3.0858` (`+0.0129` / `+0.420%`, ~1/10th of `±0.12` std err)
+- **HIP Graphs**: 100% capture & replay across both target backbone AND MTP draft `process()`/`draft()` (`graph reallocs = 0 / 0`, trunk executed nodes cut `2,089 → 1,779`, `-310` launches/step)
+- **Full-Stress Telemetry (incl. 196K)**: Peak VRAM **`23,457 / 23,324 MiB`** (`-1.17 GiB` freed vs `UD-Q8_K_XL`), peak junction temp **`78°C / 76°C`**, `VmSwap = 0 kB`, zero `dmesg` GPU/OOM errors
 
 ---
 
@@ -97,7 +97,24 @@ Driven by cold-L3 HIP Graph microbenchmarking (`tools/bench_q8_kernels.hip`) on 
 - **Standalone Cold-L3 Microbenchmark (`B=2`, `gfx1100`)**: `4096×2048` **`1.82×`** (`24.45 → 13.42 μs`, `364 → 664 GB/s`), `8192×260` **`1.55×`** (`8.39 → 5.42 μs`), `2048×8192` **`1.28×`** (`31.48 → 24.57 μs`), `MoE ffn_down` **`1.26×`** (`28.11 → 22.34 μs`), `2048×12288` **`1.20×`** (`41.87 → 35.04 μs`, `763 GB/s`), `MoE 6-op routed+shared` **`1.18×`** (`49.67 → 42.05 μs`, `742 GB/s`), `2048×248320` **`860 GB/s`**.
 - **End-to-End**: Lifts Short Code **`105.07 → 112.91 tok/s`** (`+7.5%`, **`2.07×` upstream**, with MTP acceptance rising `81.9% → 86.5%` thanks to exact `Q8_0 × F32` precision!), Short Prose **`96.10 → 99.53 tok/s`**, 50K **`101.72 → 106.75 tok/s`**, 196K **`93.60 → 97.06 tok/s` (`2.51×` upstream)**, while dropping 196K peak junction temps to **`75°C / 72°C`**.
 
-### 7. Microbench-Guided Selective `BF16 → Q8_0` Repacking (`tools/repack_bf16_to_q8_0.cpp`, `tools/bench_bf16_vs_q8.cpp`)
+### 7. `patches/07-rdna3-fusion3d-deltanet-f32-mmvf.patch` (Fusion 3D Alias Fix + DeltaNet/QSA Small-Op Graph Fusions + RDNA3 `float4` F32 MMVF)
+Driven by live decode graph dumping (`2,089` executed nodes/step) and cold-L3 HIP Graph microbenchmarking (`tools/bench_wave53_kernels.hip`), which revealed a **`~3.20 μs` per-launch floor** inside HIP Graphs on `gfx1100`:
+- **Fix Patch 02 Fusion 3D (`shexp_gate_mul_add`, `fusion.cu`, 40/40 trunk + MTP hits, `-120` launches/step, `-405 μs/step`)**:
+  - `ggml_gallocr` allocates `ffn_out` (`ADD`) in-place over `ffn_moe_out` (`add->src[0]`), causing generic `ggml_cuda_check_fusion_memory_ranges` to reject Fusion 3D on every layer.
+  - Because `dsv4_shexp_gate_mul_add_f32` finishes reading `w_sg`/`cur` before `__syncthreads()` and performs exact element-wise `shexp * g + moe → dst` afterward, exact base-pointer aliasing (`dst->data == moe->data` or `shexp->data`) is race-free while overlap with `w_sg`/`cur` remains forbidden (`13.21 → 3.33 μs`, **`3.97×`**).
+- **Fusion 3E — DeltaNet `beta_alpha` 4-Op Gating (`dsv4-hc.cu`, `fusion.cu`, 30/30 hits, `-90` launches/step, `-275 μs/step`)**:
+  - Collapses `{ADD(alpha, dt), UNARY(SOFTPLUS), MUL(*, ssm_a), RESHAPE, VIEW(beta), UNARY(SIGMOID)}` into one 64-thread kernel (`dsv4_gdn_beta_alpha_gate_f32`) writing both `gate` and `beta_sigmoid` (`12.35 → 3.20 μs`, **`3.86×`**), cleanly handling read-only external `VIEW` outputs in `ggml_can_fuse_subgraph`.
+- **Fusion 3F — DeltaNet `build_norm_gated` (`dsv4-hc.cu`, `fusion.cu`, 30/30 hits, `-60` launches/step, `-184 μs/step`)**:
+  - Collapses `{RMS_NORM(D=128), MUL(w), VIEW(z), VIEW(z_2d), UNARY(SIGMOID), MUL}` into one zero-LDS, zero-barrier 1-warp/head `float4` kernel (`dsv4_rms_norm_mul_sigmoid_mul_128_f32`, `9.32 → 3.20 μs`, **`2.91×`**), reading strided `z_2d` directly without materializing `norm` or `sigmoid(z)` (`-1.92 MB/step`).
+- **Fusion 3G — DeltaNet Coalesced `CONT(transpose) + SSM_CONV(d=4) + SILU` (`dsv4-hc.cu`, `fusion.cu`, 30/30 hits, `-30` launches/step, `-91 μs/step`)**:
+  - Eliminates the `[8192, 5] → [5, 8192]` transpose `CONT` kernel (`-9.6 MB/step`) and reads `[8192, 5]` channel-major with 100% coalesced loads + `float4` filter weights (`6.24 → 3.20 μs`, **`1.95×`**).
+- **Fusion 3H — QSA Strided `CONT(gate_view) + SIGMOID + MUL` (`dsv4-hc.cu`, `fusion.cu`, 10/10 trunk + MTP hits, `-10` launches/step, `-34 μs/step`)**:
+  - Eliminates QSA `gate_reshaped` `CONT` by reading the strided `[256, 16, T]` gate slice of `Qcur_full` directly with `float4` (`6.26 → 3.21 μs`, **`1.95×`**).
+- **RDNA3 128-Bit `float4` F32 MMVF (`mmvf.cu`, 41×/step MoE router `2048×256`, `-15 μs/step`)**:
+  - Adds `mul_mat_vec_f32_rdna3_coop<ncols_dst, 4>` (128-bit `float4`, dual FMA accumulators, 0 startup barrier, 1 single `__syncthreads()`, `5.60 → 5.25 μs`, **`1.07×`**).
+- **End-to-End**: Cuts trunk executed nodes **`2,089 → 1,779` (`-310` launches/step)** and shaves **`-1.12 ms/step`** across BOTH short and 196K decode (**`112.91 → 121.05 tok/s`** Code / **`99.53 → 110.48 tok/s`** Prose / **`106.75 → 107.54 tok/s`** 50K / **`19.46 → 18.34–18.50 ms/step`** at 196K = **`106.05 tok/s`** greedy `T=0`, **`2.74×` upstream**), with 16/16 isolated FP64-reference exactness tests passing and **100% bit-for-bit greedy parity vs Patch 06**.
+
+### 8. Microbench-Guided Selective `BF16 → Q8_0` Repacking (`tools/repack_bf16_to_q8_0.cpp`, `tools/bench_bf16_vs_q8.cpp`)
 Driven by cold-L3 per-shape `libggml-hip.so` microbenchmarking (`tools/bench_bf16_vs_q8.cpp`) and cross-module fusion inspection:
 - **Why selective repacking beats a blind full `Q8_0` quant on RDNA3**:
   - `Qwen4-35B-A3B` `UD-Q8_K_XL` is already 92% `Q8_0` (Shard 2 Engram table has `0 MiB` BF16 and can be hardlinked directly), with `4,701.6 MiB` of raw `BF16` in Shard 1 (`3,065 MiB` active in `blk.0..39`, `1,637 MiB` unused embedded `blk.40` MTP).
@@ -107,13 +124,14 @@ Driven by cold-L3 per-shape `libggml-hip.so` microbenchmarking (`tools/bench_bf1
 - **`tools/repack_bf16_to_q8_0.cpp`**: Streams GGUF v3 shards directly via `libggml-base.so` (`ggml_quantize_chunk(GGML_TYPE_Q8_0)`), preserving every KV metadata entry and every untouched tensor bit-for-bit identically while auditing per-tensor SQNR, cosine similarity, and max abs error (~18s on 4 CPU threads).
 - **KL-Divergence note on 256-expert MoE**: On `Qwen4-35B-A3B`, simply changing `-b 1024 → -b 512` on the *unmodified* `UD-Q8_K_XL` produces `Mean KLD = 0.0329` / `Same top-1 = 94.62%` due to discrete Top-8 MoE router tie-flips; the selective 160-tensor repack adds only `+0.0061` net KLD above that same-model floor (`0.0390`, `Max KLD = 3.12 < 3.47`), while a single last-layer tensor measures `KLD = 0.000029` (`99.80%` Same top-1) and 8-chunk PPL changes by only `+0.0129` (`3.0729 → 3.0858`, `+0.42%`).
 
-### 8. Combined Patch & Tooling
-- `patches/rdna3-gfx1100-full.patch` — All 14 modified files (Patches 01–06 combined) in standard `git apply` / `patch -p1` format.
+### 9. Combined Patch & Tooling
+- `patches/rdna3-gfx1100-full.patch` — All 14 modified files (Patches 01–07 combined) in standard `git apply` / `patch -p1` format.
 - `scripts/apply-and-build.sh` — One-command apply + ROCm `gfx1100` build (supports `TASKSET_CPUS` for E-core thermal-safe builds).
 - `scripts/rdna3-dpm-tune.sh` — RX 7900 XTX `dpm=auto` + `OD_SCLK_min=2600 MHz` tuning script.
 - `scripts/bench-qwen4-tiers.py` — Reproducible Short + 67K + 196K needle & throughput benchmark.
 - `tools/bench_bf16_mmvf.hip` — Standalone 11-kernel BF16 GEMV microbenchmark used to validate RDNA3 L0 cache behavior (`hipcc -O3 --offload-arch=gfx1100 tools/bench_bf16_mmvf.hip -o bench_bf16_mmvf`).
 - `tools/bench_q8_kernels.hip` — Cold-L3 HIP Graph microbenchmark comparing upstream `q8_1` + `get_int_b2` vs RDNA3 direct `Q8_0 × F32` `uint4` MMVQ & MoE kernels (`hipcc -O3 --offload-arch=gfx1100 tools/bench_q8_kernels.hip -o bench_q8_kernels && ./bench_q8_kernels [dev_id]`).
+- `tools/bench_wave53_kernels.hip` — Cold-L3 HIP Graph microbenchmark comparing Fusion 3D/3E/3F/3G/3H & RDNA3 `float4` F32 MMVF against upstream multi-kernel launch floors (`hipcc -O3 --offload-arch=gfx1100 tools/bench_wave53_kernels.hip -o bench_wave53_kernels && ./bench_wave53_kernels`).
 - `tools/bench_bf16_vs_q8.cpp` — Cold-L3 per-shape `BF16` vs `Q8_0` + 6-op MoE+shared-expert fusion microbenchmark linking `libggml-hip.so` (`g++ -O2 -std=c++17 tools/bench_bf16_vs_q8.cpp -I/path/to/llama.cpp/ggml/include -L/path/to/build/bin -Wl,-rpath,/path/to/build/bin -lggml -lggml-base -lggml-hip -o bench_bf16_vs_q8 && ./bench_bf16_vs_q8 [dev_id]`).
 - `tools/repack_bf16_to_q8_0.cpp` — Bit-exact GGUF v3 selective `BF16 → Q8_0` repacker with per-tensor SQNR/cosine audit (`g++ -O2 -std=c++17 -pthread tools/repack_bf16_to_q8_0.cpp -I/path/to/llama.cpp/ggml/include -L/path/to/build/bin -Wl,-rpath,/path/to/build/bin -lggml-base -o repack_bf16_to_q8_0`).
 
