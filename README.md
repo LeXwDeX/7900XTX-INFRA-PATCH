@@ -2,7 +2,7 @@
 
 Custom AMD RX 7900 XTX (`gfx1100` / RDNA3) ROCm/HIP kernel, HIP Graph fusion, and DPM tuning patches for `ggml-org/llama.cpp` — engineered for high-throughput, 200K-context inference of `Qwen4-35B-A3B` (`UD-Q8_K_XL` + MTP speculative decoding + DDR5-resident Engram).
 
-On a dual RX 7900 XTX (`gfx1100`, ROCm 7.2.1, serial layer split `-sm layer -ts 53,47`, `n_ctx=204800`, `-np 2 --kv-unified`, `q8_0` KV cache, stacked `draft-mtp,ngram-mod 12/2/7`, `-bs`), this 9-patch stack + selective `BF16 → Q8_0` repacking pushes live throughput from **`54.5 tok/s` → `165.7 tok/s`** (**3.04×**) on 1024-token code refactoring (`93.6%` acceptance), **`158.8 tok/s`** on 50K log extraction, **`147.7 tok/s`** at 50K context, **`118.3 tok/s`** (`14.37 ms/step`) on prose decode, **`38.67 tok/s` → `109.96 tok/s`** (**2.84×** upstream, `18.19 ms/step`, `2,875 tok/s` prefill) at **196K context**, and **`206.0 tok/s` aggregate decode (`102.2 + 103.8 tok/s` simultaneously)** under 2-way concurrency — all with `graph reallocs = 0 / 0`, `23.44 / 23.35 GiB` balanced peak VRAM (`>1.12 GiB` free per card at 196K), `83°C / 72°C` peak junction temps, `VmSwap = 0 kB`, and `+0.42%` (`+0.0129`) PPL delta over 8K tokens.
+On a dual RX 7900 XTX (`gfx1100`, ROCm 7.2.1, serial layer split `-sm layer -ts 53,47`, `n_ctx=204800`, `-np 2 --kv-unified`, `q8_0` KV cache, stacked `draft-mtp,ngram-mod 12/2/7`, `-bs`), this 9-patch stack + selective `BF16 → Q8_0` repacking + verified RDNA3 OverDrive tuning (`OD_MCLK=1350 MHz`, `OD_SCLK_min=2750 MHz`, `-50 mV`, `dpm=auto`) pushes live throughput from **`54.5 tok/s` → `165.7 tok/s`** (**3.04×**) on 1024-token code refactoring (`93.6%` acceptance), **`158.8 tok/s`** on 50K log extraction, **`122.8 tok/s`** (`13.87 ms/step`) on prose decode, **`3,339–3,509 tok/s`** 62K–67K prefill, **`3,013–3,118 tok/s` prefill & `16.29 ms/step` decode** (`135.7 tok/s` warm / `109.96 tok/s` cold-196K baseline, **2.84×+** upstream) at **196K context**, and **`206.0 tok/s` steady aggregate (`186.6 tok/s` wall-clock)** under 2-way concurrency — all with `graph reallocs = 0 / 0`, `23.44 / 23.74 GiB` peak VRAM, `81°C / 76°C` peak junction & `74°C / 72°C` peak memory temps, `VmSwap = 0 kB`, 0 GPU/VRAM errors across 480 GiB full-VRAM stress, and `+0.42%` (`+0.0129`) PPL delta over 8K tokens.
 
 ---
 
@@ -160,10 +160,28 @@ Driven by cold-L3 per-shape `libggml-hip.so` microbenchmarking (`tools/bench_bf1
 - **`tools/repack_bf16_to_q8_0.cpp`**: Streams GGUF v3 shards directly via `libggml-base.so` (`ggml_quantize_chunk(GGML_TYPE_Q8_0)`), preserving every KV metadata entry and every untouched tensor bit-for-bit identically while auditing per-tensor SQNR, cosine similarity, and max abs error (~18s on 4 CPU threads).
 - **KL-Divergence note on 256-expert MoE**: On `Qwen4-35B-A3B`, simply changing `-b 1024 → -b 512` on the *unmodified* `UD-Q8_K_XL` produces `Mean KLD = 0.0329` / `Same top-1 = 94.62%` due to discrete Top-8 MoE router tie-flips; the selective 160-tensor repack adds only `+0.0061` net KLD above that same-model floor (`0.0390`, `Max KLD = 3.12 < 3.47`), while a single last-layer tensor measures `KLD = 0.000029` (`99.80%` Same top-1) and 8-chunk PPL changes by only `+0.0129` (`3.0729 → 3.0858`, `+0.42%`).
 
-### 11. Combined Patch & Tooling
+### 11. Hardware DPM / OverDrive Tuning & ROCm Runtime Isolation (`scripts/rdna3-dpm-tune.sh`)
+Driven by GPU-vs-Host `hipEvent` timeline X-ray of Patch 09 (`91.3%` pure GPU time on `B=1`: `GPU0 5.27 ms + GPU1 4.86 ms = 10.13 ms` out of `11.10 ms` wall) and controlled clock/bandwidth ladder benchmarking on dual RX 7900 XTX:
+- **Verified 24/7 Sweet Spot (`OD_MCLK=1350 MHz`, `OD_SCLK_min=2750 MHz`, `OD_VDDGFX_OFFSET=-50 mV`, `dpm=auto`)**:
+  - **256 MiB Cold-L3 Bandwidth Ladder** (with XOR checksum): `1250 MHz` (`889.0 / 874.4 GB/s`) → `1300` (`923.7 / 909.0`) → `1325` (`941.2 / 939.3`) → **`1350` (`950.7 / 942.7`)** → `1375` (`963.4 / 952.4`) → `1400` (`986.1 / 975.7 GB/s`, auto-bumps `FCLK → 2201 MHz`). `1350 MHz` retains a **`50 MHz` GDDR6 timing safety margin** below `1400 MHz`.
+  - **480 GiB Full-VRAM Integrity & Bandwidth Stress** (`20 GiB × 12` reads per card at `M1350/S2750/-50mV`): **`969.20 GB/s` (GPU 0, `57°C junc / 58°C mem`)** & **`969.42 GB/s` (GPU 1, `61°C junc / 64°C mem`)**, **`bit_errors = 0 / 0`**, **0 `dmesg` errors**.
+  - **Zero-Noise Pure `B=1` Decode (`--spec-type none`, 8/8 bit-identical greedy)**: `87.85 tok/s` (`11.38 ms/step`, `M1250/S2600`) → `94.23` (`M1350/S2600`, `+7.3%`) → **`95.78 tok/s` (`10.44 ms/step`, `M1350/S2750`, `+9.03%`)**.
+  - **Live Production Acceptance (`Patch 09` + `-np 2 --kv-unified` + `M1350/S2750`)**:
+    - `PROSE_512`: **`122.82 tok/s`** (**`13.87 ms/step`** vs `118.33 / 14.37 ms/step`, `-0.50 ms/step`)
+    - `62K–67K Prefill`: **`3,338.8–3,509.4 tok/s`** (`+8.1%` over `3,247` at `M1250/S2600`), `15.26–15.29 ms/step` decode, `needle=True`
+    - `196K Context`: **`3,013–3,118 tok/s` prefill (`62.8–64.5s` vs `68.0s`, `+4.8%–8.4%`)**, **`16.29 ms/step` decode** (`-1.90 ms/step` vs `18.19 ms/step`; `135.68 tok/s` warm), `needle=True`, peak **`81°C / 76°C` junc**, **`74°C / 72°C` mem**, `graph reallocs = 0 / 0`, 0 new `dmesg` GPU errors
+    - `2-Way Concurrent Code`: **`205.11 tok/s`** steady aggregate, **`186.60 tok/s` wall-clock** (`5.49s` vs `5.78s`, `+5.3%`)
+- **RDNA3 SMU Safety & Rejected Hardware/ROCm Knobs (Do Not Enable)**:
+  - **Cold-Apply Rule**: Never write `pp_od_clk_voltage` while active ROCm/KFD contexts hold VRAM (repeated hot-switching can hang RDNA3 SMU with `SMU: response:0xFFFFFFFF`). `scripts/rdna3-dpm-tune.sh` enforces an idle-VRAM check (`> 2 GiB` aborts unless `ALLOW_HOT_APPLY=1`) and should be run at boot or after stopping `llama-server`.
+  - **`power_dpm_force_performance_level=high`**: Negligible `+0.3%` bandwidth (`890.2 vs 889.0 GB/s`) at ~90W idle penalty → **rejected** (keep `auto`).
+  - **`OD_VDDGFX_OFFSET=-60 mV`**: Slightly slower (`95.54 vs 95.78 tok/s`) and unstable under elevated clocks → **rejected** (keep `-50 mV`).
+  - **`HSA_ENABLE_SDMA=0`**: Regresses `-1.1%` decode & `-2.5%` prefill → **rejected**.
+  - **`GPU_MAX_HW_QUEUES=1`** & **`GGML_CUDA_GRAPH_CHUNK_SIZE=0`**: Crash ROCm `7.2.1` HIP Graph execution (`SDMA0 UTCL2` / `hipMemcpyAsync illegal memory access`) → **rejected** (keep defaults).
+
+### 12. Combined Patch & Tooling
 - `patches/rdna3-gfx1100-full.patch` — All 15 modified files (Patches 01–09 combined) in standard `git apply` / `patch -p1` format.
 - `scripts/apply-and-build.sh` — One-command apply + ROCm `gfx1100` build (supports `TASKSET_CPUS` for E-core thermal-safe builds).
-- `scripts/rdna3-dpm-tune.sh` — RX 7900 XTX `dpm=auto` + `OD_SCLK_min=2600 MHz` tuning script.
+- `scripts/rdna3-dpm-tune.sh` — RX 7900 XTX `dpm=auto` + `OD_SCLK_min=2750 MHz` + `OD_MCLK_max=1350 MHz` (`-50 mV`) tuning script with idle-VRAM safety guard.
 - `scripts/bench-qwen4-tiers.py` — Reproducible Short + 67K + 196K needle & throughput benchmark.
 - `tools/bench_bf16_mmvf.hip` — Standalone 11-kernel BF16 GEMV microbenchmark used to validate RDNA3 L0 cache behavior (`hipcc -O3 --offload-arch=gfx1100 tools/bench_bf16_mmvf.hip -o bench_bf16_mmvf`).
 - `tools/bench_q8_kernels.hip` — Cold-L3 HIP Graph microbenchmark comparing upstream `q8_1` + `get_int_b2` vs RDNA3 direct `Q8_0 × F32` `uint4` MMVQ & MoE kernels (`hipcc -O3 --offload-arch=gfx1100 tools/bench_q8_kernels.hip -o bench_q8_kernels && ./bench_q8_kernels [dev_id]`).
@@ -185,8 +203,9 @@ git checkout a4e5552dbbb8128d5a3335b7dafba40a45a24eac
 cd /path/to/7900XTX-INFRA-PATCH
 ./scripts/apply-and-build.sh /path/to/llama.cpp /path/to/llama.cpp/build-rdna3
 
-# 3. (Optional, recommended) Tune RX 7900 XTX DPM SCLK floor (requires amdgpu.ppfeaturemask=0xffffffff)
-sudo SCLK_MIN_MHZ=2600 VO_OFFSET_MV=-50 ./scripts/rdna3-dpm-tune.sh
+# 3. (Optional, recommended) Tune RX 7900 XTX DPM + OverDrive while GPUs are idle
+#    (requires amdgpu.ppfeaturemask=0xffffffff; stop llama-server before applying)
+sudo SCLK_MIN_MHZ=2750 MCLK_MAX_MHZ=1350 VO_OFFSET_MV=-50 ./scripts/rdna3-dpm-tune.sh
 
 # 4. (Optional, recommended for Qwen4-35B-A3B UD-Q8_K_XL) Selectively repack 160 winning BF16 tensors -> Q8_0
 #    Hardlink shard 2 (0 MiB BF16) to the same output directory, keeping original files untouched:
