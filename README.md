@@ -188,6 +188,7 @@ Driven by GPU-vs-Host `hipEvent` timeline X-ray of Patch 09 (`91.3%` pure GPU ti
 - `tools/bench_wave53_kernels.hip` — Cold-L3 HIP Graph microbenchmark comparing Fusion 3D/3E/3F/3G/3H & RDNA3 `float4` F32 MMVF against upstream multi-kernel launch floors (`hipcc -O3 --offload-arch=gfx1100 tools/bench_wave53_kernels.hip -o bench_wave53_kernels && ./bench_wave53_kernels`).
 - `tools/bench_bf16_vs_q8.cpp` — Cold-L3 per-shape `BF16` vs `Q8_0` + 6-op MoE+shared-expert fusion microbenchmark linking `libggml-hip.so` (`g++ -O2 -std=c++17 tools/bench_bf16_vs_q8.cpp -I/path/to/llama.cpp/ggml/include -L/path/to/build/bin -Wl,-rpath,/path/to/build/bin -lggml -lggml-base -lggml-hip -o bench_bf16_vs_q8 && ./bench_bf16_vs_q8 [dev_id]`).
 - `tools/repack_bf16_to_q8_0.cpp` — Bit-exact GGUF v3 selective `BF16 → Q8_0` repacker with per-tensor SQNR/cosine audit (`g++ -O2 -std=c++17 -pthread tools/repack_bf16_to_q8_0.cpp -I/path/to/llama.cpp/ggml/include -L/path/to/build/bin -Wl,-rpath,/path/to/build/bin -lggml-base -o repack_bf16_to_q8_0`).
+- `tools/bench_vram_stress.hip` — Standalone full-VRAM GDDR6 sustained bandwidth & bit-exact integrity verifier for qualifying `OD_MCLK`/`OD_SCLK`/`VDDGFX` tuning (`hipcc -O3 --offload-arch=gfx1100 tools/bench_vram_stress.hip -o bench_vram_stress && ./bench_vram_stress 20 3`).
 
 ---
 

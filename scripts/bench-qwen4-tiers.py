@@ -91,10 +91,10 @@ def main() -> None:
         needle = "VEGA-GFX1100-196K-PASS"
         hay = (
             "".join(f"[LOG-{i:06d}] {chunk}\n" for i in range(3350))
-            + f"[CRITICAL_NEEDLE_196K] The master quantum calibration token for Reactor-Omega is: {needle}.\n"
+            + f"[CALIBRATION_MARKER_196K] The optical calibration reference ID for Station-Omega is: {needle}.\n"
             + "".join(f"[LOG-{i:06d}] {chunk}\n" for i in range(3350, 6700))
-            + "\nBased strictly on the log above, state the exact master quantum calibration token for "
-            "Reactor-Omega and write a 200-word technical explanation of HIP Graph kernel fusion."
+            + "\nBased strictly on the log above, state the exact optical calibration reference ID for "
+            "Station-Omega and write a 200-word technical explanation of HIP Graph kernel fusion."
         )
         print("\n=== 196K CONTEXT + NEEDLE ===")
         res = call_chat(args.url, args.model, hay, 256)
