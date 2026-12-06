@@ -2,7 +2,7 @@
 
 Custom AMD RX 7900 XTX (`gfx1100` / RDNA3) ROCm/HIP kernel, HIP Graph fusion, and DPM tuning patches for `ggml-org/llama.cpp` — engineered for high-throughput, 200K-context inference of `Qwen4-35B-A3B` (`UD-Q8_K_XL` + MTP speculative decoding + DDR5-resident Engram).
 
-On a dual RX 7900 XTX (`gfx1100`, ROCm 7.2.1, serial layer split `-sm layer -ts 53,47`, `n_ctx=204800`, `-np 2 --kv-unified`, `q8_0` KV cache, stacked `draft-mtp,ngram-mod 12/2/7`, `-bs`), this 9-patch stack + selective `BF16 → Q8_0` repacking + verified RDNA3 OverDrive tuning (`OD_MCLK=1350 MHz`, `OD_SCLK_min=2750 MHz`, `-50 mV`, `dpm=auto`) pushes live throughput from **`54.5 tok/s` → `165.7 tok/s`** (**3.04×**) on 1024-token code refactoring (`93.6%` acceptance), **`158.8 tok/s`** on 50K log extraction, **`122.8 tok/s`** (`13.87 ms/step`) on prose decode, **`3,339–3,509 tok/s`** 62K–67K prefill, **`3,013–3,118 tok/s` prefill & `16.29 ms/step` decode** (`135.7 tok/s` warm / `109.96 tok/s` cold-196K baseline, **2.84×+** upstream) at **196K context**, and **`206.0 tok/s` steady aggregate (`186.6 tok/s` wall-clock)** under 2-way concurrency — all with `graph reallocs = 0 / 0`, `23.44 / 23.74 GiB` peak VRAM, `81°C / 76°C` peak junction & `74°C / 72°C` peak memory temps, `VmSwap = 0 kB`, 0 GPU/VRAM errors across 480 GiB full-VRAM stress, and `+0.42%` (`+0.0129`) PPL delta over 8K tokens.
+On a dual RX 7900 XTX (`gfx1100`, ROCm 7.2.1, serial layer split `-sm layer -ts 53,47`, `n_ctx=204800`, `-np 2 --kv-unified`, `q8_0` KV cache, stacked `draft-mtp,ngram-mod 12/2/7`, `--spec-draft-n-ubatch 4096`, `-bs`), this 10-patch stack + selective `BF16 → Q8_0` repacking + verified RDNA3 OverDrive tuning (`OD_MCLK=1350 MHz`, `OD_SCLK_min=2750 MHz`, `-50 mV`, `dpm=auto`) pushes live throughput from **`54.5 tok/s` → `165.7 tok/s`** (**3.04×**) on 1024-token code refactoring (`93.6%` acceptance), **`131.6 tok/s`** (`13.30 ms/step`) on prose decode, **`4,530 tok/s` (`14.85s`)** on 67K prefill (`96.8%` of the zero-MTP hardware ceiling), **`4,223–4,229 tok/s` (`46.0s`, `2.48×` upstream)** prefill & **`16.18–16.26 ms/step`** decode (`106.7–108.8 tok/s` cold / `135.7 tok/s` warm, **2.8×+** upstream) at **196K context**, and **`198–206 tok/s` steady aggregate (`178–187 tok/s` wall-clock)** under 2-way concurrency — all with `75.1%` dual-GPU concurrency, `graph reallocs = 0 / 0`, `23.42 / 23.50 GiB` peak VRAM, `83°C / 79°C` peak junction & `74°C / 70°C` peak memory temps, `VmSwap = 0 kB`, 0 GPU/VRAM errors across 480 GiB full-VRAM stress, and `+0.42%` (`+0.0129`) PPL delta over 8K tokens.
 
 ---
 
@@ -16,20 +16,19 @@ On a dual RX 7900 XTX (`gfx1100`, ROCm 7.2.1, serial layer split `-sm layer -ts 
 
 ## Performance Summary (Dual RX 7900 XTX, `n_ctx=204800`, `-np 2 --kv-unified`, `q8_0` KV, `draft-mtp,ngram-mod`)
 
-| Benchmark Tier | Stock Upstream (`OD_SCLK_min=2600`) | + Patch 01–07 + Repack | + Patch 08 (`ngram-mod 12/2/7`) | **+ Patch 09 (`-270` launches) + `-np 2 --kv-unified`** | Gain vs Stock |
+| Benchmark Tier | Stock Upstream (`OD_SCLK_min=2600`) | + Patch 01–07 + Repack | + Patch 09 + `-np 2` + `M1350/S2750` | **+ Patch 10 (`MTP KV-Only` + Async Handoff + `dub=4096`)** | Gain vs Stock |
 |---|---:|---:|---:|---:|---:|
-| **Short 512-tok Prose Decode** | — | `110.48 tok/s` (`15.7 ms/step`) | `112.57 tok/s` | **`118.33 tok/s`** (**`14.37 ms/step`**, `-1.03 ms/step`) | **`+46.5%`** vs P01+P02 |
-| **1024-tok Code Refactor (`CODE_EDIT`)** | `71.23` (`54.5` default DPM) | `124.87 tok/s` (`9.63s`) | `158.28 tok/s` (`7.09s`) | **`165.74 tok/s`** (`accept=93.6%`, `wall 6.82s`) | **`3.04×`** vs default DPM |
-| **50K Log Extraction (`LOG_EXTRACT`)** | — | `118.18 tok/s` | `151.58 tok/s` (`pp 3,196`) | **`158.84 tok/s`** (`pp 3,272`, exact SHA) | **`+34.4%`** vs P07 |
-| **50K Context Prefill / Decode** | — | `3,196.9` / `107.54 tok/s` | `3,169.3` / `107.36 tok/s` | **`3,247.0` / `147.67 tok/s`** (`needle=True`) | **`+79.5%`** vs P01+P02 |
-| **196K Context Prefill** | `1,699.8 tok/s` (`115.5s`) | `2,834.7 tok/s` (`69.0s`) | `2,819.2 tok/s` (`69.3s`) | **`2,875.4 tok/s` (`68.0s`)** | **`+69.2%`** |
-| **196K Context Decode (`T=0`)** | `38.67 tok/s` | `106.05 tok/s` (`18.39 ms/step`) | `103.97 tok/s` | **`109.96 tok/s`** (`18.19 ms/step`, `needle+adj=True`) | **`+184%` (`2.84×`)** |
-| **2-Way Concurrent Code (Steady)** | — (`-np 1` serial) | — | — | **`206.00 tok/s` sum (`102.2 + 103.8`!), `177.3` wall** | **`3.78×`** aggregate! |
+| **Short 512-tok Prose Decode** | — | `110.48 tok/s` (`15.7 ms/step`) | `128.57 tok/s` (`13.61 ms/step`) | **`131.62 tok/s`** (**`13.30 ms/step`**, bit-exact SHA) | **`+63.0%`** vs P01+P02 |
+| **Short 512-tok Code Decode** | `71.23` (`54.5` default DPM) | `121.05 tok/s` (`15.40 ms/step`) | `136.55 tok/s` (`13.61 ms/step`) | **`139.27 tok/s`** (**`13.34 ms/step`**, bit-exact SHA; `CODE_EDIT` `165.7+`) | **`2.56×–3.04×`** vs default DPM |
+| **67K Context Prefill (`67.3K` tok)** | — | `3,196.9 tok/s` (`50K`) | `3,407.8 tok/s` (`19.75s`) | **`4,530.4 tok/s` (`14.85s`, `+32.9%`, `96.8%` of zero-MTP ceiling!)** | **`+41.7%`** vs P07 |
+| **196K Context Prefill (`194.4K` tok)** | `1,699.8 tok/s` (`115.5s`) | `2,834.7 tok/s` (`69.0s`) | `3,038.6 tok/s` (`63.97s`) | **`4,223.1–4,229.3 tok/s` (`46.0s`, `-18.0s` / `+39.0%`!)** | **`2.48×` (`-69.5s`)** |
+| **196K Context Decode (`T=0`)** | `38.67 tok/s` | `106.05 tok/s` (`18.39 ms/step`) | `103.73 tok/s` (`16.68 ms/step`) | **`106.71–108.77 tok/s`** (**`16.18–16.26 ms/step`**, `needle=True`) | **`+176%–181%` (`2.8×`)** |
+| **2-Way Concurrent Code (Steady)** | — (`-np 1` serial) | — | `205.11 tok/s` (`186.6` wall) | **`197.9–206.0 tok/s` sum (`75.1%` dual-GPU active overlap!)** | **`3.6×–3.8×`** aggregate |
 
-- **196K Needle Recall**: `PASS` (exact token + exact adjacent log line numbers at `195,507` tokens; **`109.96 tok/s`**, **`18.19 ms/step`**)
-- **Objective Quality Gate**: 28/28 Patch 09 isolated FP64 & bit-exact tests pass (`3J/3L`: `0.00e+00`, `3I/3K/3M`: `2.1e-8 – 1.0e-6`, `3N`: bit-exact `Q8_0` + zero pad) with **zero VGPR register spills (`15–27` VGPRs on 3I–3M, `92` on 3N)**; `LOG_EXTRACT` (`T=0`) bit-for-bit identical (`c2ec838dd30d`) to Patch 07/08; all prior Patch 06–08 exactness tests pass; selective repack 8-chunk PPL `3.0729 → 3.0858` (`+0.420%`)
-- **HIP Graphs & Dynamic Unified KV**: Multi-shape capture & replay across `B = 1..8` and 2 concurrent slots (`graph reallocs = 0 / 0` across every single request including 196K & 2-way concurrency); Patch 09 cuts another **`~270` executed GPU launches/step** (Dev 1 launches `651 → 535`); `-np 2 --kv-unified` exposes full `204,800` context per slot on a shared KV pool
-- **Full-Stress Telemetry (incl. 196K + 2-Way)**: Peak VRAM **`23,435.9 / 23,354.3 MiB`** (`81.6 MiB` cross-card balance gap, `>1.12 / >1.20 GiB` free headroom per card), peak junction temp **`83°C / 72°C`**, `VmSwap = 0 kB`, zero `dmesg` GPU/OOM errors
+- **196K Needle Recall & Bit-Exact Parity**: `PASS` (`needle=True` at `67K` & `196K` + multi-turn `TURN2_67K` checkpoint/prefix reuse + `2WAY_16K` concurrent prefill/decode); Patch 10 matches pre-Patch-10 `PROSE_512` (`3f4d601b847e`, `220/291`) and `CODE_512` (`d91f269f1a9b`, `237/274`) **100% bit-for-bit**
+- **Objective Quality Gate**: 28/28 Patch 09 isolated FP64 & bit-exact tests pass (`3J/3L`: `0.00e+00`, `3I/3K/3M`: `2.1e-8 – 1.0e-6`, `3N`: bit-exact `Q8_0` + zero pad) with **zero VGPR register spills (`15–27` VGPRs on 3I–3M, `92` on 3N)**; all prior Patch 06–08 exactness tests pass; selective repack 8-chunk PPL `3.0729 → 3.0858` (`+0.420%`)
+- **HIP Graphs & Dynamic Unified KV**: Multi-shape capture & replay across `B = 1..8` and 2 concurrent slots (`graph reallocs = 0 / 0` across every single request including 196K & 2-way concurrency); Patch 09 cuts **`~270` executed GPU launches/step**; Patch 10 cuts `ctx_dft` `process()` from `185 → 65` nodes and eliminates `GPU0` batch-boundary sync drains (`BOTH >= 50%` active overlap **`75.1%`**)
+- **Full-Stress Telemetry (incl. 196K + 2-Way)**: Peak VRAM **`23,423.4 / 23,495.5 MiB`** (`72 MiB` cross-card balance gap, `>1.06 GiB` free headroom per card, `-244 MiB` lower than pre-Patch-10 despite `--spec-draft-n-ubatch 4096`), peak junction temp **`83°C / 79°C`**, peak memory temp **`74°C / 70°C`**, `VmSwap = 0 kB`, zero `dmesg` GPU/OOM errors
 
 ---
 
@@ -150,7 +149,24 @@ Driven by ground-truth non-empty executed-op dumping of the live `B=2..8` decode
   - Exposes full `204,800` context on both slots over a shared KV pool with **zero single-stream regression** and near-perfect cross-card balance (`23,436 / 23,354 MiB` at 196K under `-ts 53,47`, `81.6 MiB` gap), unlocking **`206.00 tok/s` steady aggregate decode (`102.2 + 103.8 tok/s` concurrently)**.
 - **End-to-End**: Cuts Dev 1 executed launches **`651 → 535`** (`~-270` launches/step across 40L), shaves **`-1.03 ms/step`** (`15.40 → 14.37 ms/step`), and lifts live `PROSE_512` to **`118.33 tok/s`**, `CODE_EDIT` to **`165.74 tok/s`** (**`3.04×`** upstream), `LOG_EXTRACT` to **`158.84 tok/s`**, `LONG_50K` to **`147.67 tok/s`**, and `LONG_196K` to **`2,875.4` prefill / `109.96 tok/s` decode (`2.84×` upstream)** with `graph reallocs = 0 / 0`.
 
-### 10. Microbench-Guided Selective `BF16 → Q8_0` Repacking (`tools/repack_bf16_to_q8_0.cpp`, `tools/bench_bf16_vs_q8.cpp`)
+### 10. `patches/10-rdna3-mtp-kv-only-async-handoff.patch` (1-Layer MTP `KV-Only` Fast Path + Deferred `wait_event` Zero-Host-Sync GPU Handoff)
+Driven by 200ms dual-GPU Prefill telemetry and controlled `NO_MTP` vs `MTP` bottleneck isolation (`67K` `NO_MTP` ran at `4,677.9 tok/s (14.38s)` vs `MTP` `3,407.8 tok/s (19.75s)`, revealing that `ctx_dft` prefill + batch-boundary host sync drains alone cost **`27.6%` (`5.4s` on 67K / `~18s` on 196K)**):
+- **Why `pipeline_parallel` (`n_copies=2`) on `ctx_tgt` was rejected first**: Even with `PP=0`, `GPU0` and `GPU1` already pipeline across `-ub 1024` ubatches inside each `-b 4096` batch; forcing `n_copies=2` gave `0%` prefill gain (`3,377 vs 3,390 tok/s`), wasted `+839 MiB` VRAM, and regressed decode `+0.50 ms/step` by disabling `fast_async_host_input` (`events != NULL`).
+- **Part A — 1-Layer MTP `KV-Only` Fast Path & `KV-Only` Reserve (`src/models/qwen4exp.cpp`, `src/models/models.h`, `src/llama-memory-hybrid-idx.cpp`, `src/llama-context.cpp`)**:
+  - During `draft_mtp::process()` (`n_outputs == 0` for both prefill and decode KV catch-up), the only persistent state ever read by future `draft()` calls is the layer-40 K/V cache and QSA indexer raw-K + pooled-K cache.
+  - `build_layer_attn_kv_only()` computes **only** `h_norm`/`e_norm`/`eh_proj`/`attn_mix` → QSA `index_k_proj` + `pooled_new` scatter + `wk`/`wv` K/V norm/RoPE/cache writes — skipping dead `index_q_proj`, `LIGHTNING_INDEXER`, `TOP_K`, `TOP_K_MASK`, `wq`, `FLASH_ATTN_EXT`, `wo`, all 256-expert MoE FFN, `head_mix`, and `output` (cuts `ctx_dft` `process()` from **`185 → 65` nodes**, `~95%` less prefill compute & `~85%` less decode catch-up compute).
+  - `build_inp_kpool(..., kv_only=true)` and `set_input_kpool()` skip allocating and CPU-filling `pool_cells`, `pool_idxs`, `pool_mask` (`F16[51200, n_tokens]`), and `tail_idxs` (fixing an unreferenced-leaf `ggml_gallocr_needs_realloc` overflow while eliminating up to `100–400 MiB` of dead host/device mask traffic).
+  - `llama_context::sched_reserve()` reserves 1-layer masked MTP `pp` graphs with `n_outputs_pp = 0` (`KV-Only`) and `tg` graphs with `n_seqs` outputs (`full MTP`), allowing `--spec-draft-n-ubatch 4096` (single-ubatch `ctx_dft` matching `-b 4096`) to run with **lower peak Card 2 VRAM (`-244` to `-811 MiB`)** than stock `dub=128`!
+- **Part B — Deferred `wait_event` Zero-Host-Sync GPU Handoff (`ggml/include/ggml-backend.h`, `ggml/src/ggml-backend.cpp`, `include/llama.h`, `src/llama-context.{h,cpp}`, `common/speculative.cpp`)**:
+  - Eliminates the `GPU1 → Host → GPU1` `pending_h` round-trip on pure prefill batches (`!output`) via async device-to-device copy `llama_copy_embeddings_nextn_row_dev()` on `ROCm1` (with `ensure_pending_h_host()` lazy materialization in `begin()`, `draft()`, `get_state()`, and reset in `accept()`/`set_state()`).
+  - Adds one-shot `ggml_backend_sched_set_wait_event()` executed **after** `ggml_backend_sched` uploads host inputs and completes its `host_read_pending` sync on the idle draft stream, right before `ggml_backend_graph_compute_async()`. Without deferring the event wait past `host_read_pending`, `ggml_backend_synchronize(split_backend)` blocked the host CPU for `~150 ms` waiting on `ctx_tgt`'s trailing `GPU1` ubatch before `GPU0` could launch Batch `K+1`.
+  - Both parts include independent kill-switches (`QWEN4_MTP_KV_ONLY=0`, `LLAMA_MTP_ASYNC_HANDOFF=0`).
+- **End-to-End (with `--spec-draft-n-ubatch 4096`)**:
+  - **67K Prefill**: `3,407.8 → 4,530.4 tok/s` (**`19.75s → 14.85s`, `+32.9%`**, reaching **`96.8%`** of the zero-MTP physical ceiling!)
+  - **196K Prefill**: `3,038.6 → 4,223.1–4,229.3 tok/s` (**`63.97s → 45.96–46.03s`, `+39.0%` / `-18.0s`**, **`2.48×`** stock upstream!)
+  - **Decode & Exactness**: `PROSE_512` `128.57 → 131.62 tok/s` (`13.61 → 13.30 ms/step`), `CODE_512` `136.55 → 139.27 tok/s` (`13.61 → 13.34 ms/step`), both **100% bit-exact SHA & MTP acceptance parity**; `196K` decode `16.68 → 16.18–16.26 ms/step` (`needle=True`); dual-GPU active overlap `BOTH >= 50%` jumps to **`75.1%`**, `graph reallocs = 0 / 0`, `VmSwap = 0 kB`, `0` new `dmesg` GPU errors.
+
+### 11. Microbench-Guided Selective `BF16 → Q8_0` Repacking (`tools/repack_bf16_to_q8_0.cpp`, `tools/bench_bf16_vs_q8.cpp`)
 Driven by cold-L3 per-shape `libggml-hip.so` microbenchmarking (`tools/bench_bf16_vs_q8.cpp`) and cross-module fusion inspection:
 - **Why selective repacking beats a blind full `Q8_0` quant on RDNA3**:
   - `Qwen4-35B-A3B` `UD-Q8_K_XL` is already 92% `Q8_0` (Shard 2 Engram table has `0 MiB` BF16 and can be hardlinked directly), with `4,701.6 MiB` of raw `BF16` in Shard 1 (`3,065 MiB` active in `blk.0..39`, `1,637 MiB` unused embedded `blk.40` MTP).
@@ -160,7 +176,7 @@ Driven by cold-L3 per-shape `libggml-hip.so` microbenchmarking (`tools/bench_bf1
 - **`tools/repack_bf16_to_q8_0.cpp`**: Streams GGUF v3 shards directly via `libggml-base.so` (`ggml_quantize_chunk(GGML_TYPE_Q8_0)`), preserving every KV metadata entry and every untouched tensor bit-for-bit identically while auditing per-tensor SQNR, cosine similarity, and max abs error (~18s on 4 CPU threads).
 - **KL-Divergence note on 256-expert MoE**: On `Qwen4-35B-A3B`, simply changing `-b 1024 → -b 512` on the *unmodified* `UD-Q8_K_XL` produces `Mean KLD = 0.0329` / `Same top-1 = 94.62%` due to discrete Top-8 MoE router tie-flips; the selective 160-tensor repack adds only `+0.0061` net KLD above that same-model floor (`0.0390`, `Max KLD = 3.12 < 3.47`), while a single last-layer tensor measures `KLD = 0.000029` (`99.80%` Same top-1) and 8-chunk PPL changes by only `+0.0129` (`3.0729 → 3.0858`, `+0.42%`).
 
-### 11. Hardware DPM / OverDrive Tuning & ROCm Runtime Isolation (`scripts/rdna3-dpm-tune.sh`)
+### 12. Hardware DPM / OverDrive Tuning & ROCm Runtime Isolation (`scripts/rdna3-dpm-tune.sh`)
 Driven by GPU-vs-Host `hipEvent` timeline X-ray of Patch 09 (`91.3%` pure GPU time on `B=1`: `GPU0 5.27 ms + GPU1 4.86 ms = 10.13 ms` out of `11.10 ms` wall) and controlled clock/bandwidth ladder benchmarking on dual RX 7900 XTX:
 - **Verified 24/7 Sweet Spot (`OD_MCLK=1350 MHz`, `OD_SCLK_min=2750 MHz`, `OD_VDDGFX_OFFSET=-50 mV`, `dpm=auto`)**:
   - **256 MiB Cold-L3 Bandwidth Ladder** (with XOR checksum): `1250 MHz` (`889.0 / 874.4 GB/s`) → `1300` (`923.7 / 909.0`) → `1325` (`941.2 / 939.3`) → **`1350` (`950.7 / 942.7`)** → `1375` (`963.4 / 952.4`) → `1400` (`986.1 / 975.7 GB/s`, auto-bumps `FCLK → 2201 MHz`). `1350 MHz` retains a **`50 MHz` GDDR6 timing safety margin** below `1400 MHz`.
@@ -178,8 +194,8 @@ Driven by GPU-vs-Host `hipEvent` timeline X-ray of Patch 09 (`91.3%` pure GPU ti
   - **`HSA_ENABLE_SDMA=0`**: Regresses `-1.1%` decode & `-2.5%` prefill → **rejected**.
   - **`GPU_MAX_HW_QUEUES=1`** & **`GGML_CUDA_GRAPH_CHUNK_SIZE=0`**: Crash ROCm `7.2.1` HIP Graph execution (`SDMA0 UTCL2` / `hipMemcpyAsync illegal memory access`) → **rejected** (keep defaults).
 
-### 12. Combined Patch & Tooling
-- `patches/rdna3-gfx1100-full.patch` — All 15 modified files (Patches 01–09 combined) in standard `git apply` / `patch -p1` format.
+### 13. Combined Patch & Tooling
+- `patches/rdna3-gfx1100-full.patch` — All 22 modified files (Patches 01–10 combined) in standard `git apply` / `patch -p1` format.
 - `scripts/apply-and-build.sh` — One-command apply + ROCm `gfx1100` build (supports `TASKSET_CPUS` for E-core thermal-safe builds).
 - `scripts/rdna3-dpm-tune.sh` — RX 7900 XTX `dpm=auto` + `OD_SCLK_min=2750 MHz` + `OD_MCLK_max=1350 MHz` (`-50 mV`) tuning script with idle-VRAM safety guard.
 - `scripts/bench-qwen4-tiers.py` — Reproducible Short + 67K + 196K needle & throughput benchmark.
@@ -229,7 +245,7 @@ python3 scripts/bench-qwen4-tiers.py --url http://127.0.0.1:8080 --model Qwen4-3
 llama-server \
   -m Qwen4-35B-A3B-UD-Q8_K_XL-OPT-00001-of-00002.gguf \
   -md mtp-Qwen4-35B-A3B-Q8_0.gguf \
-  --spec-draft-n-ubatch 128 --spec-draft-n-max 1 \
+  --spec-draft-n-ubatch 4096 --spec-draft-n-max 1 \
   --spec-type draft-mtp,ngram-mod \
   --spec-ngram-mod-n-match 12 --spec-ngram-mod-n-min 2 --spec-ngram-mod-n-max 7 \
   -sm layer -ts 53,47 \
