@@ -187,7 +187,27 @@ Driven by long-context (`67K–196K`) `fattn` dispatch profiling under stacked `
     - `2WAY_67K_MIXED` (67K + short): `273.02 → 318.70 tok/s` (**`+16.7%`** A/B; live prod **`381.94 tok/s` steady**, `wall 3.34s`)
   - **Rejected Note (GPU `ARGSORT` for `top_k=0, top_p<1`)**: A native 4-pass 8-bit HIP radix `ARGSORT` passed 13/13 unit tests (`43×–122×` faster than CPU `std::sort`), but live A/B proved it regresses `top_k=0, top_p=0.95` e2e by `-11%` (`101.3 → 89.9 tok/s`) because enabling GPU `ARGSORT` triggers `llama-context.cpp` to copy `3 MB × B` (`logits+probs+candidates`) over PCIe 4.0 x4 alongside unoptimized `GET_ROWS`/`CUMSUM` (`1.25 ms/row`) — cleanly excluded.
 
-### 12. Microbench-Guided Selective `BF16 → Q8_0` Repacking (`tools/repack_bf16_to_q8_0.cpp`, `tools/bench_bf16_vs_q8.cpp`)
+### 12. `patches/12-rdna3-dflash2-qwen4.patch` (Qwen4 `DFlash2` Speculative Decoding Acceleration, Anchor-Row Skip, GPU Async Handoff & Pure-SWA Prefill Skip)
+Driven by end-to-end A/B evaluation of `RadixArk/Qwen4-35B-A3B-Dflash2` (`Q8_0`, 5 GQA layers, `sliding_window=2048`, `block_size=8`, `target_layers=[20,24,28,32,36]`) vs 1-layer MTP on dual RX 7900 XTX (`UD-Q8_K_XL-OPT`, `200K` unified KV):
+- **Qwen4 Target Feature Tap Fix (`src/models/qwen4exp.cpp`)**:
+  - `RadixArk/Qwen4-35B-A3B-Dflash2` was trained on `attn_mix.cur` (`post_next_hc_mix`) rather than `hc_stream_mean(res_hc)`. Tapping `attn_mix.cur` (default-on with `QWEN4_DFLASH_ATTN_MIX=0` kill-switch) raises draft acceptance length from `~1.93 → 2.79–3.94` (code/edit).
+- **`LLM_ARCH_DFLASH` Dual-Scheduler Graph Reuse (`src/llama-context.cpp`)**:
+  - Extends Patch 03 `dual_sched_enabled` to `LLM_ARCH_DFLASH` and routes small `inject` (`embd_row || embd`, `n_tokens <= 16`) batches to `slot 0` (`sched_no_out`) and `draft` batches to `slot 1` (`sched`), locking both into `0/0` HIP Graph reuse.
+- **Bit-Exact Anchor-Row & Reserve-Tail Skip (`src/models/dflash2.cpp`)**:
+  - `build_dflash2_selector()` never scores position `0` (the known anchor token) or positions `>= block_size`. Slicing `cur` to `[1..block_size-1]` before `build_logits` (`lm_head`), `ggml_top_k`, `ggml_get_rows`, and `dflash_selector_hidden` (kill-switch `QWEN4_DFLASH2_SKIP_ANCHOR=0`) cuts vocab-head/top-k work by `25%–33%` (`n_max=3/2`), trims worst-case `sched_reserve` logits scratch from `1,024 → 14` rows (**freeing `~884 MiB` on GPU 1**), and preserves 100% bit-identical draft acceptance.
+- **GPU-Side Deferred `ev_layer_inp_written` Async Handoff (`src/llama-context.{h,cpp}`)**:
+  - Mirrors Patch 10's `LLAMA_MTP_ASYNC_HANDOFF` for `layer_inp_dev` (non-Metal, kill-switch `LLAMA_DFLASH_ASYNC_HANDOFF=0`), replacing the host-blocking `ggml_backend_event_synchronize` with a deferred device-side `ggml_backend_sched_set_wait_event`.
+- **Full-Chain Pure-SWA Prefill Tail-Skip (`include/llama.h`, `src/llama-context.{h,cpp}`, `src/models/qwen4exp.cpp`, `common/speculative.{h,cpp}`, `tools/server/server-context.cpp`)**:
+  - For pure-SWA draft models (`n_swa=2048`, non-hybrid, non-recurrent) on text-only prompts (`find_next_media_chunk(0).first == nullptr`, safely handling `--mmproj` servers where `has_mtmd` is always true), skips both `ctx_dft` injection and `ctx_tgt` `build_layer_inp_dev()` writes for prefix positions `< pos_next() - (n_swa + 256)` (`QWEN4_DFLASH_SWA_SKIP=0` kill-switch), preserving the full `2,304`-token SWA tail without `sched_reserve` churn.
+- **Recommended Dual-7900-XTX Sweet Spot (`-devd ROCm1 --spec-draft-n-max 3 --spec-draft-n-ubatch 1024 --spec-draft-sampling probabilistic --spec-type draft-dflash2,ngram-mod --spec-ngram-mod-n-match 24 --spec-ngram-mod-n-min 4 --spec-ngram-mod-n-max 7`)**:
+  - `-devd ROCm1` co-locates all 5 DFlash2 layers on the same GPU as `layer_inp_dev` & shared `output.weight` (`copies=1`, eliminating cross-GPU splits); `n_max=3` (`B=4`) stays cleanly on Patch 06's `ne1 <= 4` direct `Q8_0 × F32` `mmvq` fast path (avoiding the `-21%` `B=5` cliff); `ngram-mod 24/4` avoids preempting DFlash2 on short boilerplate while accelerating repetitive edits; `probabilistic` enables exact lossless rejection sampling at `T > 0`.
+  - **End-to-End vs Patch 11 MTP (Dual RX 7900 XTX, `200K` `-np 2 --kv-unified`)**:
+    - `CODE_512 (T=0)`: `134.06 → 158.40 tok/s` (**`+18.2%`**); `CODE_EDIT`: `151.89 → 214.71 tok/s` (**`+41.4%`**, `93.1%` acc, `mean len 3.94`)
+    - `2WAY_CODE` (`-np 2`): `200.87 / 182.06 → 226.14 / 199.08 tok/s` (**`+12.6%` steady / `+9.4%` wall**)
+    - `196K Prefill`: `3,690 (pre-skip) → 4,289.9 tok/s` (`43.14s`, **new record**, beats Patch 11 MTP `4,109–4,229 tok/s`); `67K Prefill`: `4,460.6 tok/s` (`needle=True` at both 67K & 196K)
+    - `POST-196K VRAM`: `23,417 / 19,749 MiB` (**frees `3.52 GiB` VRAM** and lowers GPU 1 junction temp **`-9°C`** vs MTP, `VmSwap = 0 kB`, `0` `dmesg` GPU errors).
+
+### 13. Microbench-Guided Selective `BF16 → Q8_0` Repacking (`tools/repack_bf16_to_q8_0.cpp`, `tools/bench_bf16_vs_q8.cpp`)
 Driven by cold-L3 per-shape `libggml-hip.so` microbenchmarking (`tools/bench_bf16_vs_q8.cpp`) and cross-module fusion inspection:
 - **Why selective repacking beats a blind full `Q8_0` quant on RDNA3**:
   - `Qwen4-35B-A3B` `UD-Q8_K_XL` is already 92% `Q8_0` (Shard 2 Engram table has `0 MiB` BF16 and can be hardlinked directly), with `4,701.6 MiB` of raw `BF16` in Shard 1 (`3,065 MiB` active in `blk.0..39`, `1,637 MiB` unused embedded `blk.40` MTP).
@@ -197,7 +217,7 @@ Driven by cold-L3 per-shape `libggml-hip.so` microbenchmarking (`tools/bench_bf1
 - **`tools/repack_bf16_to_q8_0.cpp`**: Streams GGUF v3 shards directly via `libggml-base.so` (`ggml_quantize_chunk(GGML_TYPE_Q8_0)`), preserving every KV metadata entry and every untouched tensor bit-for-bit identically while auditing per-tensor SQNR, cosine similarity, and max abs error (~18s on 4 CPU threads).
 - **KL-Divergence note on 256-expert MoE**: On `Qwen4-35B-A3B`, simply changing `-b 1024 → -b 512` on the *unmodified* `UD-Q8_K_XL` produces `Mean KLD = 0.0329` / `Same top-1 = 94.62%` due to discrete Top-8 MoE router tie-flips; the selective 160-tensor repack adds only `+0.0061` net KLD above that same-model floor (`0.0390`, `Max KLD = 3.12 < 3.47`), while a single last-layer tensor measures `KLD = 0.000029` (`99.80%` Same top-1) and 8-chunk PPL changes by only `+0.0129` (`3.0729 → 3.0858`, `+0.42%`).
 
-### 13. Hardware DPM / OverDrive Tuning & ROCm Runtime Isolation (`scripts/rdna3-dpm-tune.sh`)
+### 14. Hardware DPM / OverDrive Tuning & ROCm Runtime Isolation (`scripts/rdna3-dpm-tune.sh`)
 Driven by GPU-vs-Host `hipEvent` timeline X-ray of Patch 09 (`91.3%` pure GPU time on `B=1`: `GPU0 5.27 ms + GPU1 4.86 ms = 10.13 ms` out of `11.10 ms` wall) and controlled clock/bandwidth ladder benchmarking on dual RX 7900 XTX:
 - **Verified 24/7 Sweet Spot (`OD_MCLK=1350 MHz`, `OD_SCLK_min=2750 MHz`, `OD_VDDGFX_OFFSET=-50 mV`, `dpm=auto`)**:
   - **256 MiB Cold-L3 Bandwidth Ladder** (with XOR checksum): `1250 MHz` (`889.0 / 874.4 GB/s`) → `1300` (`923.7 / 909.0`) → `1325` (`941.2 / 939.3`) → **`1350` (`950.7 / 942.7`)** → `1375` (`963.4 / 952.4`) → `1400` (`986.1 / 975.7 GB/s`, auto-bumps `FCLK → 2201 MHz`). `1350 MHz` retains a **`50 MHz` GDDR6 timing safety margin** below `1400 MHz`.
@@ -215,8 +235,8 @@ Driven by GPU-vs-Host `hipEvent` timeline X-ray of Patch 09 (`91.3%` pure GPU ti
   - **`HSA_ENABLE_SDMA=0`**: Regresses `-1.1%` decode & `-2.5%` prefill → **rejected**.
   - **`GPU_MAX_HW_QUEUES=1`** & **`GGML_CUDA_GRAPH_CHUNK_SIZE=0`**: Crash ROCm `7.2.1` HIP Graph execution (`SDMA0 UTCL2` / `hipMemcpyAsync illegal memory access`) → **rejected** (keep defaults).
 
-### 14. Combined Patch & Tooling
-- `patches/rdna3-gfx1100-full.patch` — All 26 modified files (Patches 01–11 combined) in standard `git apply` / `patch -p1` format.
+### 15. Combined Patch & Tooling
+- `patches/rdna3-gfx1100-full.patch` — All 28 modified files (Patches 01–12 combined) in standard `git apply` / `patch -p1` format.
 - `scripts/apply-and-build.sh` — One-command apply + ROCm `gfx1100` build (supports `TASKSET_CPUS` for E-core thermal-safe builds).
 - `scripts/rdna3-dpm-tune.sh` — RX 7900 XTX `dpm=auto` + `OD_SCLK_min=2750 MHz` + `OD_MCLK_max=1350 MHz` (`-50 mV`) tuning script with idle-VRAM safety guard.
 - `scripts/bench-qwen4-tiers.py` — Reproducible Short + 67K + 196K needle & throughput benchmark.
@@ -261,6 +281,25 @@ python3 scripts/bench-qwen4-tiers.py --url http://127.0.0.1:8080 --model Qwen4-3
 ```
 
 ### Reference `llama-server` Launch Flags (Dual 7900 XTX, 200K Context, 64 GiB DDR5)
+
+**Option A — `DFlash2` Draft (Patch 12, recommended for coding, editing, 2-way concurrency, 196K prefill, and `-3.5 GiB` GPU 1 VRAM):**
+
+```bash
+llama-server \
+  -m Qwen4-35B-A3B-UD-Q8_K_XL-OPT-00001-of-00002.gguf \
+  -md Qwen4-35B-A3B-DFlash2-Q8_0.gguf -devd ROCm1 \
+  -ngld 99 -ctkd f16 -ctvd f16 --spec-draft-n-ubatch 1024 --spec-draft-n-max 3 \
+  --spec-draft-sampling probabilistic \
+  --spec-type draft-dflash2,ngram-mod \
+  --spec-ngram-mod-n-match 24 --spec-ngram-mod-n-min 4 --spec-ngram-mod-n-max 7 \
+  -sm layer -ts 53,47 \
+  -c 204800 -np 2 --kv-unified -b 4096 -ub 1024 \
+  -ctk q8_0 -ctv q8_0 \
+  -ot per_layer_token_embd=CPU -bs \
+  --no-mmproj-offload --cache-ram 16384 --ctx-checkpoints 64
+```
+
+**Option B — 1-Layer `MTP` Draft (Patch 10–11):**
 
 ```bash
 llama-server \
